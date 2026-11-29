@@ -26,6 +26,16 @@ PI_FLAGS = -O3 -march=armv8-a -mtune=cortex-a72 -pthread -DTASR_NW=8 -std=c11 -D
 tasr_cli_a72: tasr_cli.c $(SRC) $(HDR)
 	$(CC) $(PI_FLAGS) -o $@ tasr_cli.c $(SRC) -lm
 
+# FreeBSD / other non-Linux on arm64 (e.g. a Pi 4 running FreeBSD). Build: make tasr_cli_bsd
+# Same A72 NEON flags as tasr_cli_a72, but -std=gnu11 instead of strict -std=c11:
+# on FreeBSD, strict C11 hides M_PI and posix_memalign (the -D_DEFAULT_SOURCE that
+# unhides them on glibc is a no-op there). gnu11 keeps __BSD_VISIBLE on. CPU pinning
+# is skipped automatically (the affinity code in tinyasr.c is #ifdef __linux__).
+# See FREEBSD-BUILD.md.
+BSD_FLAGS = -O3 -march=armv8-a -mtune=cortex-a72 -pthread -DTASR_NW=8 -std=gnu11 -ffp-contract=off -funroll-loops -I../components/tinyasr/include -I../components/tinyasr -Wall -Wno-unused-function
+tasr_cli_bsd: tasr_cli.c $(SRC) $(HDR)
+	$(CC) $(BSD_FLAGS) -o $@ tasr_cli.c $(SRC) -lm
+
 # Android/phone (ARMv8.2-A + DOTPROD, any phone ~2019+). Build in Termux: make tasr_cli_phone
 PHONE_FLAGS = -O3 -march=armv8.2-a+dotprod -pthread -DTASR_NW=8 -std=c11 -D_DEFAULT_SOURCE -ffp-contract=off -funroll-loops -I../components/tinyasr/include -I../components/tinyasr -Wall -Wno-unused-function
 tasr_cli_phone: tasr_cli.c $(SRC) $(HDR)

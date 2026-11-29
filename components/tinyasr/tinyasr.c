@@ -32,9 +32,13 @@ void (*tasr_parallel)(tasr_job_fn fn, void *ctx, int n) = serial_parallel;
 // phone no slice of the even split lands on a slow core. Idle workers spin briefly (jobs
 // come back to back within an utterance), then sleep on a condition variable so nothing burns CPU between utterances.
 #include <pthread.h>
-#include <sched.h>
 #include <stdio.h>
 #include <stdatomic.h>
+#if defined(__linux__)
+#include <sched.h>   // CPU affinity: pin pool workers to specific cores (big.LITTLE)
+#else
+#include <unistd.h>  // sysconf(_SC_NPROCESSORS_ONLN); no Linux affinity/sysfs here
+#endif
 #if defined(__aarch64__)
 #define POOL_RELAX() __asm__ volatile("yield")
 #elif defined(__x86_64__)
@@ -62,12 +66,14 @@ static void *pool_worker(void *arg)
 {
     const int w = (int)(intptr_t)arg;
     unsigned seen = pool.gen0;
+#if defined(__linux__)
     if (pool.cpu[w] >= 0) {
         cpu_set_t set;
         CPU_ZERO(&set);
         CPU_SET(pool.cpu[w], &set);
         sched_setaffinity(0, sizeof(set), &set);
     }
+#endif
     for (;;) {
         unsigned g = seen;
         for (int i = 0; i < POOL_SPIN && (g = atomic_load_explicit(&pool.gen, memory_order_acquire)) == seen; i++) POOL_RELAX();
@@ -131,10 +137,12 @@ int tasr_set_threads(int n)
 {
     // Preserve the caller's original taskset/cpuset restriction before we pin it.
     // Reuse it when resizing the pool: the caller is then pinned to just one core.
+#if defined(__linux__)
     static cpu_set_t allowed;
     static int affinity_saved = 0;
     if (!affinity_saved && sched_getaffinity(0, sizeof(allowed), &allowed) == 0)
         affinity_saved = 1;
+#endif
     if (pool.nt > 1) {  // stop the current workers
         tasr_parallel = serial_parallel;
         pool.fn = NULL;
@@ -144,6 +152,7 @@ int tasr_set_threads(int n)
     pool.nt = 1;
     // rank cores by capacity, fastest first (stable, so equal cores keep their order)
     int cap[TASR_NW], nc = 0;
+#if defined(__linux__)
     for (int c = 0; c < 1024 && nc < TASR_NW; c++) {
         char path[80];
         snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpu_capacity", c);
@@ -157,6 +166,13 @@ int tasr_set_threads(int n)
         }
         fclose(f);
     }
+#else
+    // No sysfs cpu_capacity (FreeBSD, macOS, ...): treat every online CPU as an
+    // equal, unpinned core. The pool still parallelises the even split; it just
+    // can't pin workers (fine on the Pi 4's four identical A72 cores).
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    for (int c = 0; c < ncpu && nc < TASR_NW; c++) { cap[nc] = 1; pool.cpu[nc] = -1; nc++; }
+#endif
     for (int w = nc; w < TASR_NW; w++) pool.cpu[w] = -1;
     if (n <= 0) {  // auto: one worker per core with at least half the top capacity (a slow core would stall the split)
         n = 0;
@@ -173,10 +189,12 @@ int tasr_set_threads(int n)
         tasr_parallel = pool_parallel;
         // pin caller to the fastest core so spinning workers on the other fast cores
         // don't cause the scheduler to migrate the main thread to a little core
+#if defined(__linux__)
         if (pool.cpu[0] >= 0) {
             cpu_set_t set; CPU_ZERO(&set); CPU_SET(pool.cpu[0], &set);
             sched_setaffinity(0, sizeof(set), &set);
         }
+#endif
     }
     return pool.nt;
 }

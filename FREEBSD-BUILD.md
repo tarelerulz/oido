@@ -1,10 +1,26 @@
 # Building oido on FreeBSD (Raspberry Pi 4 / arm64)
 
-These notes cover building the CPU engine (`tasr_cli_a72`) and transcribing WAV
+These notes cover building the CPU engine (`tasr_cli_bsd`) and transcribing WAV
 files on **FreeBSD running on a Pi 4** (or any FreeBSD/arm64 box with a
-Cortex-A72-class core). The Pi 4's CPU is the same Cortex-A72 the `tasr_cli_a72`
-target is tuned for, so no code changes are expected — only the OS layer differs
-from the Raspberry Pi OS instructions in the main README.
+Cortex-A72-class core).
+
+The repo has explicit FreeBSD support: a dedicated `tasr_cli_bsd` make target and
+`#ifdef __linux__` guards around the Linux-only CPU-affinity code in
+`components/tinyasr/tinyasr.c`. Two things made this necessary (both handled for
+you, noted here so you know why):
+
+- The thread pool pins workers with the **Linux** affinity API (`sched_setaffinity`,
+  `cpu_set_t`, sysfs `cpu_capacity`), which FreeBSD doesn't have. The guards skip
+  pinning on FreeBSD and fall back to an unpinned pool sized by `sysconf` — no loss
+  on the Pi 4's four identical A72 cores.
+- Strict `-std=c11` hides `M_PI` and `posix_memalign` on FreeBSD (the
+  `-D_DEFAULT_SOURCE` that unhides them on Linux is a no-op there). The
+  `tasr_cli_bsd` target uses `-std=gnu11` instead.
+
+Verification note: the FreeBSD code path was compiled and run on arm64 (Linux,
+with `__linux__` forced off) — it builds and the pool initializes. A true
+end-to-end run on FreeBSD itself has **not** been done yet; if the build or a
+transcription misbehaves, that's the thing to report.
 
 The main README's `host/pi400_setup.sh` and the live-mic hooks (`oido_nano.sh`,
 `phone/oido_web.py`) are **Raspberry Pi OS / ALSA / PulseAudio** specific and do
@@ -27,19 +43,19 @@ pkg install ffmpeg          # convert audio to 16 kHz mono WAV
 
 ```sh
 cd oido/host
-make tasr_cli_a72           # -> host/tasr_cli_a72  (NEON, Cortex-A72)
+make tasr_cli_bsd           # -> host/tasr_cli_bsd  (NEON, Cortex-A72, gnu11)
 ```
 
 Notes:
-- The target's flags are `-O3 -march=armv8-a -mtune=cortex-a72 -pthread
-  -std=c11 ...`, all accepted by FreeBSD's clang on arm64.
-- `-D_DEFAULT_SOURCE` in the flags is a glibc feature macro; FreeBSD's headers
-  ignore it harmlessly.
-- If the compile fails, it will most likely be a Linux/glibc-ism in
-  `components/tinyasr/`. Capture the first error and open an issue.
-
-Do **not** build `tasr_cli_phone` here — it needs ARMv8.2 + dot-product, which
-the Pi 4's A72 does not have. `tasr_cli_a72` is the correct target.
+- Use **`tasr_cli_bsd`**, not `tasr_cli_a72`. They share the A72 NEON flags, but
+  the `_bsd` target uses `-std=gnu11` so FreeBSD's headers expose `M_PI` and
+  `posix_memalign`. `tasr_cli_a72` (strict `-std=c11`) will fail to compile on
+  FreeBSD.
+- Do **not** build `tasr_cli_phone` — it needs ARMv8.2 + dot-product, which the
+  Pi 4's A72 does not have.
+- If the compile still fails, capture the first error and open an issue — the
+  known FreeBSD snags (affinity API, strict-C11 visibility) are already handled,
+  so anything new is worth reporting.
 
 ## 3. Get the model files (not in the repo)
 
@@ -64,7 +80,7 @@ Expected SHA-256 (FreeBSD's tool is `sha256`, not `sha256sum`):
 Input must be **16 kHz mono 16-bit WAV**. Test with the bundled sample:
 
 ```sh
-./tasr_cli_a72 ../models/nemo8.tnm --lm ../models/nemo_lm.tlm --beam 4 ../samples/jfk.wav
+./tasr_cli_bsd ../models/nemo8.tnm --lm ../models/nemo_lm.tlm --beam 4 ../samples/jfk.wav
 ```
 
 Expected output:
@@ -77,19 +93,19 @@ Threads default to the number of cores; override with `TASR_THREADS` (the Pi 4
 has 4 cores):
 
 ```sh
-TASR_THREADS=4 ./tasr_cli_a72 ../models/nemo8.tnm --lm ../models/nemo_lm.tlm clip.wav
+TASR_THREADS=4 ./tasr_cli_bsd ../models/nemo8.tnm --lm ../models/nemo_lm.tlm clip.wav
 ```
 
 ## 5. Batch a whole folder
 
-`tasr_cli_a72` only accepts 16 kHz mono PCM16 WAV, so normalize each input with
+`tasr_cli_bsd` only accepts 16 kHz mono PCM16 WAV, so normalize each input with
 ffmpeg first:
 
 ```sh
 for f in /path/to/audio/*; do
     ffmpeg -nostdin -loglevel error -i "$f" -ar 16000 -ac 1 -f wav /tmp/clip.wav -y
     printf '=== %s ===\n' "$f"
-    ./tasr_cli_a72 ../models/nemo8.tnm --lm ../models/nemo_lm.tlm --beam 4 /tmp/clip.wav
+    ./tasr_cli_bsd ../models/nemo8.tnm --lm ../models/nemo_lm.tlm --beam 4 /tmp/clip.wav
 done
 ```
 
