@@ -43,7 +43,7 @@ Wall-clock time to transcribe a 10-second clip, median of 10 runs, beam 4 with t
 
 On the Pi this build is the fastest in wall-clock time. v2 uses less CPU time but finishes later. Only one clip is shown; these are not word-error benchmarks.
 
-**GPU:** the encoder also runs on the Pi 400's GPU, level with the CPU on a 10 s clip (0.55 s vs 0.58 s wall) with the CPU cores almost idle. See [Running on the Pi 400 GPU](#running-on-the-pi-400-gpu-experimental) and the [full write-up](https://github.com/tarelerulz/gpu-port-kit/blob/main/OIDO_GPU_STORY.md).
+**GPU:** the encoder also runs on the Pi 400's GPU with the CPU cores almost idle, but it is slower than the current CPU build: on a 10 s clip, 463 ms on the GPU against 323 ms on the CPU (2026-11-22). See [Running on the Pi 400 GPU](#running-on-the-pi-400-gpu-experimental) and the [full write-up](https://github.com/tarelerulz/gpu-port-kit/blob/main/OIDO_GPU_STORY.md).
 
 ## Credits
 
@@ -138,7 +138,7 @@ Not tested on a Pi 5. The Pi 5's Cortex-A76 has the ARMv8.2 dot-product instruct
 
 ## Running on the Pi 400 GPU (experimental)
 
-The encoder also runs on the Pi 400's GPU (V3D 4.2, via Vulkan), with the CPU cores almost idle. On a 10-second clip the GPU path took 0.54 s of GPU time on 2026-11-13 (wall time 0.55 s against 0.58 s for the CPU build), down from 3.3 s for the first working version. On a 5-second clip it was 0.30 s against 0.28 s on the CPU. It gives the same text as the CPU build on the test clips, but it decodes greedily, without the language model, so unusual words can come out with stray letters. For the language model on the GPU path, build `host/tasr_lmdecode` (`make -C host tasr_lmdecode`) and see "Decoding" in the kit README. It is not faster than the CPU on this board, only level with it. It has not been voice-tested in daily dictation.
+The encoder also runs on the Pi 400's GPU (V3D 4.2, via Vulkan), with the CPU cores almost idle. On a 10-second clip the GPU path took 0.54 s of GPU time on 2026-11-13 (wall time 0.55 s against 0.58 s for the CPU build), down from 3.3 s for the first working version. On a 5-second clip it was 0.30 s against 0.28 s on the CPU. It gives the same text as the CPU build on the test clips, but it decodes greedily, without the language model, so unusual words can come out with stray letters. For the language model on the GPU path, build `host/tasr_lmdecode` (`make -C host tasr_lmdecode`) and see "Decoding" in the kit README. On that date it was level with the CPU. The CPU build has become faster since: in the 2026-11-22 run a 10 s clip took 323 ms on the CPU and 463 ms on the GPU ([BENCHMARKS.md](BENCHMARKS.md)). It has not been voice-tested in daily dictation.
 
 How it got there (data layout, turning every heavy step into one matrix multiply, a hand-written QPU assembly matmul, a higher GPU clock, then removing wasted work and jobs, plus what did not help) is written up in [OIDO_GPU_STORY.md](https://github.com/tarelerulz/gpu-port-kit/blob/main/OIDO_GPU_STORY.md). The code and benchmarks are in [gpu-port-kit](https://github.com/tarelerulz/gpu-port-kit).
 
