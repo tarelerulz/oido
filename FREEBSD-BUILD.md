@@ -113,9 +113,45 @@ done
 `pytasr` C-extension module and numpy built on the host; the shell loop above
 avoids that and is the simplest reliable path on FreeBSD.)
 
+## FreeBSD amd64 (Intel/AMD)
+
+From `host/`, use `make tasr_cli_x86_candidate test_kernels_x86` and run
+`./test_kernels_x86`. The candidate target leaves the active executable alone;
+`make tasr_cli_x86` builds the normal executable. These targets use
+`-march=native` and GNU C11, which exposes the required FreeBSD math/POSIX APIs.
+Do not add `-mavx2 -mfma` on Sandy Bridge: that CPU does not support them.
+
+The SSE4.1 int8 GEMM kernel computes four time rows by two output channels,
+reusing sign-extended inputs and weights. Linear layers with padded input
+widths up to 1024 use this tiled path. It uses exact int32 accumulation,
+including for -128 inputs, and retains the existing floating-point scale/bias
+order. Longer rows, ARM kernels and scalar-only builds retain their existing
+paths. `test_kernels_x86` checks 700 shapes against a scalar reference,
+including tails, unaligned inputs, extreme values and scaled linear outputs.
+
+Speed notes (i5-2500, 4 threads, 11 s clip, whole-process wall, median of 25
+interleaved runs): the first SSE4.1 build took 180 ms, the build with the
+changes below 143 ms; a longer clip went from 252 to 200 ms. Transcripts and
+integer results are identical.
+
+- The activation tile and the weight tile are widened to int16 once per call
+  (thread-local scratch, up to 64 rows x K 1024 x 16 channels), so the hot loop
+  is only load + `pmaddwd` + `paddd`. This measured 14.4 -> 21 GMAC/s on one
+  core. `tasr_gemm_s8_xr_strided` does the same for K-blocked rows, so the
+  front-end layers (K > 1024) use it too.
+- `tasr_dot48_rows` and `tasr_dot48_4q` (attention) have SSE4.1 versions:
+  4 query rows against each key row, 2.1x faster than the scalar loop.
+- `make test_dot48_x86 && ./test_dot48_x86` checks the attention kernels;
+  `test_kernels_x86` also covers the K-blocked path (k = 1056, 1536).
+- Not changed: softmax and P*V in attention, ARM and scalar paths.
+
+On the i5-2500, use `TASR_THREADS=3` for the measured desktop configuration.
+Local OSS/XFCE launchers in `~/bin` provide working live dictation; the
+Pi-specific live-capture scripts below remain unsupported on FreeBSD.
+
 ## What does not work on FreeBSD
 
-- **Live microphone dictation** — `oido_nano.sh` / the web server use ALSA
+- **Pi live microphone scripts** — `oido_nano.sh` / the web server use ALSA
   `arecord` / PulseAudio `parecord`, which FreeBSD doesn't have (it uses
   OSS/sndio). Would need reworking to capture audio; file transcription does not.
 - **The GPU (Vulkan/V3D) port** under `port/gpu/` — that targets the Pi's V3D 4.2
