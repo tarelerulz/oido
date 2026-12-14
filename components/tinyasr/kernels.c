@@ -280,6 +280,79 @@ void tasr_dot_rows_s8(const int8_t *w, const int8_t *x, int ldq, int T, int kp, 
         out[t] = r;
     }
 }
+#elif defined(__SSE4_1__) && !defined(TASR_NO_SIMD)
+#include <immintrin.h>
+// x86 (SSE4.1): signed int8 dot via sign-extend to int16 + pmaddwd (_mm_madd_epi16).
+// Sandy Bridge and up. No AVX2/VNNI needed, so the integer path stays 128-bit; still
+// ~16 MACs per few ops vs the scalar fallback. Mirrors the NEON 4/2/1-row layout.
+static inline int32_t tasr__hsum_epi32(__m128i v)
+{
+    v = _mm_add_epi32(v, _mm_shuffle_epi32(v, _MM_SHUFFLE(1, 0, 3, 2)));
+    v = _mm_add_epi32(v, _mm_shuffle_epi32(v, _MM_SHUFFLE(2, 3, 0, 1)));
+    return _mm_cvtsi128_si32(v);
+}
+#define TASR__MAC16(ACC, A, I, WLO, WHI) do {                                           \
+    __m128i _v = _mm_loadu_si128((const __m128i *)((A) + (I)));                          \
+    (ACC) = _mm_add_epi32((ACC),                                                         \
+        _mm_add_epi32(_mm_madd_epi16(_mm_cvtepi8_epi16(_v), (WLO)),                       \
+                      _mm_madd_epi16(_mm_cvtepi8_epi16(_mm_srli_si128(_v, 8)), (WHI))));  \
+} while (0)
+void tasr_dot_rows_s8(const int8_t *w, const int8_t *x, int ldq, int T, int kp, int32_t *out)
+{
+    int t = 0;
+    for (; t + 3 < T; t += 4) {
+        const int8_t *a0 = x + (size_t)t * ldq, *a1 = a0 + ldq, *a2 = a1 + ldq, *a3 = a2 + ldq;
+        __m128i c0 = _mm_setzero_si128(), c1 = c0, c2 = c0, c3 = c0;
+        int i = 0;
+        for (; i <= kp - 16; i += 16) {
+            __m128i vw = _mm_loadu_si128((const __m128i *)(w + i));
+            __m128i wlo = _mm_cvtepi8_epi16(vw);
+            __m128i whi = _mm_cvtepi8_epi16(_mm_srli_si128(vw, 8));
+            TASR__MAC16(c0, a0, i, wlo, whi);
+            TASR__MAC16(c1, a1, i, wlo, whi);
+            TASR__MAC16(c2, a2, i, wlo, whi);
+            TASR__MAC16(c3, a3, i, wlo, whi);
+        }
+        int32_t r0 = tasr__hsum_epi32(c0), r1 = tasr__hsum_epi32(c1),
+                r2 = tasr__hsum_epi32(c2), r3 = tasr__hsum_epi32(c3);
+        for (; i < kp; i++) {
+            int32_t wv = w[i];
+            r0 += (int32_t)a0[i] * wv; r1 += (int32_t)a1[i] * wv;
+            r2 += (int32_t)a2[i] * wv; r3 += (int32_t)a3[i] * wv;
+        }
+        out[t] = r0; out[t + 1] = r1; out[t + 2] = r2; out[t + 3] = r3;
+    }
+    for (; t + 1 < T; t += 2) {
+        const int8_t *a0 = x + (size_t)t * ldq, *a1 = a0 + ldq;
+        __m128i c0 = _mm_setzero_si128(), c1 = c0;
+        int i = 0;
+        for (; i <= kp - 16; i += 16) {
+            __m128i vw = _mm_loadu_si128((const __m128i *)(w + i));
+            __m128i wlo = _mm_cvtepi8_epi16(vw);
+            __m128i whi = _mm_cvtepi8_epi16(_mm_srli_si128(vw, 8));
+            TASR__MAC16(c0, a0, i, wlo, whi);
+            TASR__MAC16(c1, a1, i, wlo, whi);
+        }
+        int32_t r0 = tasr__hsum_epi32(c0), r1 = tasr__hsum_epi32(c1);
+        for (; i < kp; i++) { r0 += (int32_t)a0[i] * w[i]; r1 += (int32_t)a1[i] * w[i]; }
+        out[t] = r0; out[t + 1] = r1;
+    }
+    for (; t < T; t++) {
+        const int8_t *a = x + (size_t)t * ldq;
+        __m128i c0 = _mm_setzero_si128();
+        int i = 0;
+        for (; i <= kp - 16; i += 16) {
+            __m128i vw = _mm_loadu_si128((const __m128i *)(w + i));
+            __m128i wlo = _mm_cvtepi8_epi16(vw);
+            __m128i whi = _mm_cvtepi8_epi16(_mm_srli_si128(vw, 8));
+            TASR__MAC16(c0, a, i, wlo, whi);
+        }
+        int32_t r = tasr__hsum_epi32(c0);
+        for (; i < kp; i++) r += (int32_t)a[i] * (int32_t)w[i];
+        out[t] = r;
+    }
+}
+#undef TASR__MAC16
 #else
 void tasr_dot_rows_s8(const int8_t *w, const int8_t *x, int ldq, int T, int kp, int32_t *out)
 {
@@ -410,6 +483,9 @@ void tasr_quant_rows(const float *x, int T, int K, int ldx, int8_t *xq, int ldq,
 static void tasr_gemm_s8_xr_strided(const int8_t *W, int ldw, int kn, int nb, const int8_t *x, int ldq, int T, int32_t *acc, int accum);
 #endif
 
+#if defined(__SSE4_1__) && !defined(TASR_NO_SIMD) && !defined(__aarch64__)
+void tasr_gemm_s8_xr_strided(const int8_t *W, int ldw, int kn, int nb, const int8_t *x, int ldq, int T, int32_t *acc, int accum);
+#endif
 void tasr_qlin_range(const tasr_qlin_t *L, const int8_t *xq, const float *xs, int T, int ldq, float *y, int ldy,
                      int8_t *wtmp, int32_t *acc, int n0, int n1)
 {
@@ -531,7 +607,13 @@ void tasr_qlin_range(const tasr_qlin_t *L, const int8_t *xq, const float *xs, in
         return;
     }
 #endif
-    if (L->bits == 8 && kp <= 256) {  // x-stationary kernel (wins for short rows only), 16 outputs x 64 rows per tile
+    if (L->bits == 8 && kp <=
+#if defined(__SSE4_1__) && !defined(TASR_NO_SIMD)
+        1024
+#else
+        256
+#endif
+    ) {  // 16 outputs x 64 rows; SSE reuses activations across output channels.
         for (int nb0 = n0; nb0 < n1; nb0 += 16) {
             const int nb = n1 - nb0 < 16 ? n1 - nb0 : 16;
             const float *sw = L->s + nb0, *bb = L->b + nb0;
@@ -553,6 +635,29 @@ void tasr_qlin_range(const tasr_qlin_t *L, const int8_t *xq, const float *xs, in
         // cache resident, and accumulate 16 outputs x 64 rows in acc, so every weight byte is fetched once per 64 rows
         const int nk = (kp + 511) / 512;
         const int kc = ((kp + nk - 1) / nk + 31) & ~31;  // multiple of 32 (int4 unpack granularity)
+#if defined(__SSE4_1__) && !defined(TASR_NO_SIMD)
+        if (L->bits == 8) {  // x86: K-blocked widened-int16 GEMM, 16 outputs x 64 rows per tile
+            for (int nb0 = n0; nb0 < n1; nb0 += 16) {
+                const int nb = n1 - nb0 < 16 ? n1 - nb0 : 16;
+                const float *sw = L->s + nb0, *bb = L->b + nb0;
+                for (int t0 = 0; t0 < T; t0 += 64) {
+                    const int tn = T - t0 < 64 ? T - t0 : 64;
+                    for (int k0 = 0; k0 < kp; k0 += kc) {
+                        const int kn = kp - k0 < kc ? kp - k0 : kc;
+                        tasr_gemm_s8_xr_strided(L->w + (size_t)nb0 * kp + k0, kp, kn, nb,
+                                                xq + (size_t)t0 * ldq + k0, ldq, tn, acc, k0 > 0);
+                    }
+                    for (int t = 0; t < tn; t++) {
+                        float *yo = y + (size_t)(t0 + t) * ldy + nb0;
+                        const int32_t *a = acc + t * nb;
+                        const float xst = xs[t0 + t];
+                        for (int j = 0; j < nb; j++) yo[j] = (float)a[j] * xst * sw[j] + bb[j];
+                    }
+                }
+            }
+            return;
+        }
+#endif
         int32_t part[64];
         for (int nb0 = n0; nb0 < n1; nb0 += 16) {
             const int nb = n1 - nb0 < 16 ? n1 - nb0 : 16;
@@ -1089,6 +1194,60 @@ void tasr_dot48_4q(const int8_t *q4, int ldq, const int8_t *x, int ldx, int T,
         c3 = vpadalq_s16(c3, vmlal_high_s8(vmull_s8(vget_low_s8(q31), v1l), q31, v1));
         c3 = vpadalq_s16(c3, vmlal_high_s8(vmull_s8(vget_low_s8(q32), v2l), q32, v2));
         o0[t] = vaddvq_s32(c0); o1[t] = vaddvq_s32(c1); o2[t] = vaddvq_s32(c2); o3[t] = vaddvq_s32(c3);
+    }
+}
+#elif defined(__SSE4_1__) && !defined(TASR_NO_SIMD)
+// x86 (SSE4.1): 48-wide int8 dots. The query is widened to int16 once; each key row is widened once and multiplied
+// with pmaddwd against all query rows. Integer arithmetic only, so results equal the scalar versions exactly.
+static inline void tasr__widen48(const int8_t *p, __m128i *k)
+{
+    k[0] = _mm_cvtepi8_epi16(_mm_loadl_epi64((const __m128i *)(p)));
+    k[1] = _mm_cvtepi8_epi16(_mm_loadl_epi64((const __m128i *)(p + 8)));
+    k[2] = _mm_cvtepi8_epi16(_mm_loadl_epi64((const __m128i *)(p + 16)));
+    k[3] = _mm_cvtepi8_epi16(_mm_loadl_epi64((const __m128i *)(p + 24)));
+    k[4] = _mm_cvtepi8_epi16(_mm_loadl_epi64((const __m128i *)(p + 32)));
+    k[5] = _mm_cvtepi8_epi16(_mm_loadl_epi64((const __m128i *)(p + 40)));
+}
+static inline __m128i tasr__mac48(const __m128i *k, const __m128i *q)
+{
+    __m128i a = _mm_add_epi32(_mm_madd_epi16(k[0], q[0]), _mm_madd_epi16(k[1], q[1]));
+    __m128i b = _mm_add_epi32(_mm_madd_epi16(k[2], q[2]), _mm_madd_epi16(k[3], q[3]));
+    __m128i c = _mm_add_epi32(_mm_madd_epi16(k[4], q[4]), _mm_madd_epi16(k[5], q[5]));
+    return _mm_add_epi32(_mm_add_epi32(a, b), c);
+}
+void tasr_dot48_rows(const int8_t *q, const int8_t *x, int ldx, int T, int32_t *out)
+{
+    __m128i qv[6];
+    tasr__widen48(q, qv);
+    int t = 0;
+    for (; t + 3 < T; t += 4) {
+        __m128i k[6];
+        tasr__widen48(x + (size_t)t * ldx, k);       __m128i s0 = tasr__mac48(k, qv);
+        tasr__widen48(x + (size_t)(t + 1) * ldx, k); __m128i s1 = tasr__mac48(k, qv);
+        tasr__widen48(x + (size_t)(t + 2) * ldx, k); __m128i s2 = tasr__mac48(k, qv);
+        tasr__widen48(x + (size_t)(t + 3) * ldx, k); __m128i s3 = tasr__mac48(k, qv);
+        _mm_storeu_si128((__m128i *)(out + t), _mm_hadd_epi32(_mm_hadd_epi32(s0, s1), _mm_hadd_epi32(s2, s3)));
+    }
+    for (; t < T; t++) {
+        __m128i k[6];
+        tasr__widen48(x + (size_t)t * ldx, k);
+        out[t] = tasr__hsum_epi32(tasr__mac48(k, qv));
+    }
+}
+void tasr_dot48_4q(const int8_t *q4, int ldq, const int8_t *x, int ldx, int T,
+                   int32_t *o0, int32_t *o1, int32_t *o2, int32_t *o3)
+{
+    __m128i q0[6], q1[6], q2[6], q3[6];
+    tasr__widen48(q4, q0); tasr__widen48(q4 + ldq, q1); tasr__widen48(q4 + 2 * ldq, q2); tasr__widen48(q4 + 3 * ldq, q3);
+    for (int t = 0; t < T; t++) {
+        __m128i k[6];
+        tasr__widen48(x + (size_t)t * ldx, k);
+        __m128i r = _mm_hadd_epi32(_mm_hadd_epi32(tasr__mac48(k, q0), tasr__mac48(k, q1)),
+                                   _mm_hadd_epi32(tasr__mac48(k, q2), tasr__mac48(k, q3)));
+        o0[t] = _mm_cvtsi128_si32(r);
+        o1[t] = _mm_extract_epi32(r, 1);
+        o2[t] = _mm_extract_epi32(r, 2);
+        o3[t] = _mm_extract_epi32(r, 3);
     }
 }
 #else
@@ -1774,6 +1933,170 @@ static __attribute__((noinline)) void tasr_gemm_s8_xr_strided(const int8_t *W, i
         tasr_gemm_s8_xr_tail_neon(W, ldw, kn, nb, x + (size_t)t * ldq, ldq, T - t, acc + (size_t)t * nb, accum);
 }
 
+void tasr_gemm_s8_xr(const int8_t *W, int kp, int nb, const int8_t *x, int ldq, int T, int32_t *acc)
+{
+    tasr_gemm_s8_xr_strided(W, kp, kp, nb, x, ldq, T, acc, 0);
+}
+#elif defined(__SSE4_1__) && !defined(TASR_NO_SIMD)
+// Four time rows by two output channels. Reuse each expanded activation
+// for two channels and each expanded weight for four time rows.
+// Full signed int8 range, including -128; no saturating arithmetic.
+static void tasr__gemm_s8_xr_base(const int8_t *W, int kp, int nb, const int8_t *x, int ldq, int T, int32_t *acc)
+{
+    int t = 0;
+    for (; t + 3 < T; t += 4) {
+        int j = 0;
+        for (; j + 1 < nb; j += 2) {
+            __m128i c00 = _mm_setzero_si128();
+            __m128i c01 = _mm_setzero_si128();
+            __m128i c10 = _mm_setzero_si128();
+            __m128i c11 = _mm_setzero_si128();
+            __m128i c20 = _mm_setzero_si128();
+            __m128i c21 = _mm_setzero_si128();
+            __m128i c30 = _mm_setzero_si128();
+            __m128i c31 = _mm_setzero_si128();
+            int i = 0;
+            for (; i + 7 < kp; i += 8) {
+                __m128i w0 = _mm_cvtepi8_epi16(_mm_loadl_epi64((const __m128i *)(W + (size_t)(j + 0) * kp + i)));
+                __m128i w1 = _mm_cvtepi8_epi16(_mm_loadl_epi64((const __m128i *)(W + (size_t)(j + 1) * kp + i)));
+                __m128i a0 = _mm_cvtepi8_epi16(_mm_loadl_epi64((const __m128i *)(x + (size_t)(t + 0) * ldq + i)));
+                c00 = _mm_add_epi32(c00, _mm_madd_epi16(a0, w0));
+                c01 = _mm_add_epi32(c01, _mm_madd_epi16(a0, w1));
+                __m128i a1 = _mm_cvtepi8_epi16(_mm_loadl_epi64((const __m128i *)(x + (size_t)(t + 1) * ldq + i)));
+                c10 = _mm_add_epi32(c10, _mm_madd_epi16(a1, w0));
+                c11 = _mm_add_epi32(c11, _mm_madd_epi16(a1, w1));
+                __m128i a2 = _mm_cvtepi8_epi16(_mm_loadl_epi64((const __m128i *)(x + (size_t)(t + 2) * ldq + i)));
+                c20 = _mm_add_epi32(c20, _mm_madd_epi16(a2, w0));
+                c21 = _mm_add_epi32(c21, _mm_madd_epi16(a2, w1));
+                __m128i a3 = _mm_cvtepi8_epi16(_mm_loadl_epi64((const __m128i *)(x + (size_t)(t + 3) * ldq + i)));
+                c30 = _mm_add_epi32(c30, _mm_madd_epi16(a3, w0));
+                c31 = _mm_add_epi32(c31, _mm_madd_epi16(a3, w1));
+            }
+            int32_t r00 = tasr__hsum_epi32(c00);
+            int32_t r01 = tasr__hsum_epi32(c01);
+            int32_t r10 = tasr__hsum_epi32(c10);
+            int32_t r11 = tasr__hsum_epi32(c11);
+            int32_t r20 = tasr__hsum_epi32(c20);
+            int32_t r21 = tasr__hsum_epi32(c21);
+            int32_t r30 = tasr__hsum_epi32(c30);
+            int32_t r31 = tasr__hsum_epi32(c31);
+            for (; i < kp; i++) {
+                r00 += (int32_t)x[(size_t)(t + 0) * ldq + i] * W[(size_t)(j + 0) * kp + i];
+                r01 += (int32_t)x[(size_t)(t + 0) * ldq + i] * W[(size_t)(j + 1) * kp + i];
+                r10 += (int32_t)x[(size_t)(t + 1) * ldq + i] * W[(size_t)(j + 0) * kp + i];
+                r11 += (int32_t)x[(size_t)(t + 1) * ldq + i] * W[(size_t)(j + 1) * kp + i];
+                r20 += (int32_t)x[(size_t)(t + 2) * ldq + i] * W[(size_t)(j + 0) * kp + i];
+                r21 += (int32_t)x[(size_t)(t + 2) * ldq + i] * W[(size_t)(j + 1) * kp + i];
+                r30 += (int32_t)x[(size_t)(t + 3) * ldq + i] * W[(size_t)(j + 0) * kp + i];
+                r31 += (int32_t)x[(size_t)(t + 3) * ldq + i] * W[(size_t)(j + 1) * kp + i];
+            }
+            acc[(size_t)(t + 0) * nb + j + 0] = r00;
+            acc[(size_t)(t + 0) * nb + j + 1] = r01;
+            acc[(size_t)(t + 1) * nb + j + 0] = r10;
+            acc[(size_t)(t + 1) * nb + j + 1] = r11;
+            acc[(size_t)(t + 2) * nb + j + 0] = r20;
+            acc[(size_t)(t + 2) * nb + j + 1] = r21;
+            acc[(size_t)(t + 3) * nb + j + 0] = r30;
+            acc[(size_t)(t + 3) * nb + j + 1] = r31;
+        }
+        for (; j < nb; j++) {
+            int32_t tail[4];
+            tasr_dot_rows_s8(W + (size_t)j * kp, x + (size_t)t * ldq, ldq, 4, kp, tail);
+            for (int r = 0; r < 4; r++) acc[(size_t)(t + r) * nb + j] = tail[r];
+        }
+    }
+    for (; t < T; t++)
+        for (int j = 0; j < nb; j++)
+            acc[(size_t)t * nb + j] = tasr_dot_s8(x + (size_t)t * ldq, W + (size_t)j * kp, kp);
+}
+// Fast path: widen the activation tile and the weight tile to int16 once per call, so the hot loop is pure
+// load + pmaddwd + paddd (no pmovsxbw per iteration). 4 time rows x 2 channels per block. Integer arithmetic, so the
+// result is bit-identical to the base version (full int8 range incl. -128, no saturation).
+#define TASR_X86_W16_MAXT 64
+#define TASR_X86_W16_MAXK 1024
+#define TASR_X86_W16_MAXN 16
+static __thread int16_t tasr__x16[TASR_X86_W16_MAXT * TASR_X86_W16_MAXK] __attribute__((aligned(64)));
+static __thread int16_t tasr__w16[TASR_X86_W16_MAXN * TASR_X86_W16_MAXK] __attribute__((aligned(64)));
+static inline void tasr__widen_rows(int16_t *dst, const int8_t *src, int ld, int rows, int kp)
+{
+    for (int r = 0; r < rows; r++) {
+        const int8_t *s = src + (size_t)r * ld;
+        int16_t *d = dst + (size_t)r * kp;
+        for (int i = 0; i < kp; i += 8)
+            _mm_store_si128((__m128i *)(d + i), _mm_cvtepi8_epi16(_mm_loadl_epi64((const __m128i *)(s + i))));
+    }
+}
+// acc[t*nb + j] (+)= dot(x[t][0..kn), W[j][0..kn)); W rows are ldw apart, x rows ldq apart.
+void tasr_gemm_s8_xr_strided(const int8_t *W, int ldw, int kn, int nb, const int8_t *x, int ldq, int T, int32_t *acc, int accum)
+{
+    if ((kn & 7) || kn > TASR_X86_W16_MAXK || T > TASR_X86_W16_MAXT || nb > TASR_X86_W16_MAXN || T < 4 || nb < 2) {
+        if (ldw == kn && !accum) {
+            tasr__gemm_s8_xr_base(W, kn, nb, x, ldq, T, acc);
+        } else {
+            for (int t = 0; t < T; t++)
+                for (int j = 0; j < nb; j++) {
+                    int32_t v = tasr_dot_s8(x + (size_t)t * ldq, W + (size_t)j * ldw, kn);
+                    acc[(size_t)t * nb + j] = accum ? acc[(size_t)t * nb + j] + v : v;
+                }
+        }
+        return;
+    }
+    tasr__widen_rows(tasr__x16, x, ldq, T, kn);
+    tasr__widen_rows(tasr__w16, W, ldw, nb, kn);
+    const int kp = kn;
+    int t = 0;
+    for (; t + 3 < T; t += 4) {
+        const int16_t *a0 = tasr__x16 + (size_t)t * kp, *a1 = a0 + kp, *a2 = a1 + kp, *a3 = a2 + kp;
+        int j = 0;
+        for (; j + 1 < nb; j += 2) {
+            const int16_t *w0 = tasr__w16 + (size_t)j * kp, *w1 = w0 + kp;
+            __m128i c00 = _mm_setzero_si128(), c01 = c00, c10 = c00, c11 = c00, c20 = c00, c21 = c00, c30 = c00, c31 = c00;
+            for (int i = 0; i < kp; i += 8) {
+                __m128i v0 = _mm_load_si128((const __m128i *)(w0 + i));
+                __m128i v1 = _mm_load_si128((const __m128i *)(w1 + i));
+                __m128i x0 = _mm_load_si128((const __m128i *)(a0 + i));
+                c00 = _mm_add_epi32(c00, _mm_madd_epi16(x0, v0));
+                c01 = _mm_add_epi32(c01, _mm_madd_epi16(x0, v1));
+                __m128i x1 = _mm_load_si128((const __m128i *)(a1 + i));
+                c10 = _mm_add_epi32(c10, _mm_madd_epi16(x1, v0));
+                c11 = _mm_add_epi32(c11, _mm_madd_epi16(x1, v1));
+                __m128i x2 = _mm_load_si128((const __m128i *)(a2 + i));
+                c20 = _mm_add_epi32(c20, _mm_madd_epi16(x2, v0));
+                c21 = _mm_add_epi32(c21, _mm_madd_epi16(x2, v1));
+                __m128i x3 = _mm_load_si128((const __m128i *)(a3 + i));
+                c30 = _mm_add_epi32(c30, _mm_madd_epi16(x3, v0));
+                c31 = _mm_add_epi32(c31, _mm_madd_epi16(x3, v1));
+            }
+            int32_t *o0 = acc + (size_t)(t + 0) * nb + j, *o1 = acc + (size_t)(t + 1) * nb + j,
+                    *o2 = acc + (size_t)(t + 2) * nb + j, *o3 = acc + (size_t)(t + 3) * nb + j;
+            if (accum) {
+                o0[0] += tasr__hsum_epi32(c00); o0[1] += tasr__hsum_epi32(c01);
+                o1[0] += tasr__hsum_epi32(c10); o1[1] += tasr__hsum_epi32(c11);
+                o2[0] += tasr__hsum_epi32(c20); o2[1] += tasr__hsum_epi32(c21);
+                o3[0] += tasr__hsum_epi32(c30); o3[1] += tasr__hsum_epi32(c31);
+            } else {
+                o0[0] = tasr__hsum_epi32(c00); o0[1] = tasr__hsum_epi32(c01);
+                o1[0] = tasr__hsum_epi32(c10); o1[1] = tasr__hsum_epi32(c11);
+                o2[0] = tasr__hsum_epi32(c20); o2[1] = tasr__hsum_epi32(c21);
+                o3[0] = tasr__hsum_epi32(c30); o3[1] = tasr__hsum_epi32(c31);
+            }
+        }
+        for (; j < nb; j++) {
+            int32_t tail[4];
+            tasr_dot_rows_s8(W + (size_t)j * ldw, x + (size_t)t * ldq, ldq, 4, kn, tail);
+            for (int r = 0; r < 4; r++) {
+                int32_t *o = acc + (size_t)(t + r) * nb + j;
+                *o = accum ? *o + tail[r] : tail[r];
+            }
+        }
+    }
+    for (; t < T; t++)
+        for (int j = 0; j < nb; j++) {
+            int32_t v = tasr_dot_s8(x + (size_t)t * ldq, W + (size_t)j * ldw, kn);
+            int32_t *o = acc + (size_t)t * nb + j;
+            *o = accum ? *o + v : v;
+        }
+}
 void tasr_gemm_s8_xr(const int8_t *W, int kp, int nb, const int8_t *x, int ldq, int T, int32_t *acc)
 {
     tasr_gemm_s8_xr_strided(W, kp, kp, nb, x, ldq, T, acc, 0);

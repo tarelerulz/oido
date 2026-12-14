@@ -36,6 +36,22 @@ BSD_FLAGS = -O3 -march=armv8-a -mtune=cortex-a72 -pthread -DTASR_NW=8 -std=gnu11
 tasr_cli_bsd: tasr_cli.c $(SRC) $(HDR)
 	$(CC) $(BSD_FLAGS) -o $@ tasr_cli.c $(SRC) -lm
 
+# Native x86 (FreeBSD amd64 or Linux). Sandy Bridge uses SSE4.1/AVX1;
+# do not force AVX2/FMA on older CPUs. Keep floating-point operation order.
+X86_FLAGS = -O3 -march=native -pthread -DTASR_NW=8 -std=gnu11 -ffp-contract=off -funroll-loops -I../components/tinyasr/include -I../components/tinyasr -Wall -Wno-unused-function
+tasr_cli_x86: tasr_cli.c $(SRC) $(HDR)
+	$(CC) $(X86_FLAGS) -o $@ tasr_cli.c $(SRC) -lm
+
+# Build separately so a running dictation installation is not overwritten.
+tasr_cli_x86_candidate: tasr_cli.c $(SRC) $(HDR)
+	$(CC) $(X86_FLAGS) -o $@ tasr_cli.c $(SRC) -lm
+
+test_kernels_x86: test_kernels_x86.c ../components/tinyasr/kernels.c $(HDR)
+	$(CC) $(X86_FLAGS) -o $@ test_kernels_x86.c ../components/tinyasr/kernels.c -lm
+
+test_dot48_x86: test_dot48_x86.c ../components/tinyasr/kernels.c $(HDR)
+	$(CC) $(X86_FLAGS) -o $@ test_dot48_x86.c ../components/tinyasr/kernels.c -lm
+
 # Android/phone (ARMv8.2-A + DOTPROD, any phone ~2019+). Build in Termux: make tasr_cli_phone
 PHONE_FLAGS = -O3 -march=armv8.2-a+dotprod -pthread -DTASR_NW=8 -std=c11 -D_DEFAULT_SOURCE -ffp-contract=off -funroll-loops -I../components/tinyasr/include -I../components/tinyasr -Wall -Wno-unused-function
 tasr_cli_phone: tasr_cli.c $(SRC) $(HDR)
